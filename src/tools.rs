@@ -258,6 +258,22 @@ const LEADS: &[&str] = &[
     "find out ",
     "google ",
     "tell me ",
+    "give me ",
+    "show me ",
+    "do you know ",
+    "i want to know ",
+];
+// Question openers a search engine matches as words ("what are the top ..." finds pages about "top").
+const OPENERS: &[&str] = &[
+    "what are the ",
+    "what is the ",
+    "what's the ",
+    "whats the ",
+    "what are ",
+    "what is ",
+    "what's ",
+    "which are the ",
+    "which is the ",
 ];
 
 pub fn query(text: &str) -> String {
@@ -279,6 +295,13 @@ pub fn query(text: &str) -> String {
         match LEADS.iter().find(|p| l.starts_with(*p)) {
             Some(p) => q = q[p.len()..].trim_start().to_string(),
             None => break,
+        }
+    }
+    let l = q.to_lowercase();
+    if let Some(p) = OPENERS.iter().find(|p| l.starts_with(*p)) {
+        // only when enough words are left to search on
+        if q[p.len()..].split_whitespace().count() >= 3 {
+            q = q[p.len()..].trim_start().to_string();
         }
     }
     let q: Vec<&str> = q.split_whitespace().take(16).collect();
@@ -1468,7 +1491,22 @@ mod tests {
     fn derives_search_queries() {
         assert_eq!(
             query("Search the web: what is the latest stable NixOS release? Give the source link."),
-            "what is the latest stable NixOS release"
+            "latest stable NixOS release"
+        );
+        assert_eq!(
+            query("What are the top news headlines today?"),
+            "top news headlines today"
+        );
+        assert_eq!(
+            query("Can you tell me what's the weather in Manila this week?"),
+            "weather in Manila this week"
+        );
+        // too little left to search on: the question stays whole
+        assert_eq!(query("What is Bitcoin?"), "What is Bitcoin");
+        assert_eq!(query("What is the Own1?"), "What is the Own1");
+        assert_eq!(
+            query("Who won the F1 race this weekend?"),
+            "Who won the F1 race this weekend"
         );
         assert_eq!(
             query("Please look up bitcoin price today"),
