@@ -120,6 +120,8 @@ pub struct Reply {
     pub secs: f64,
     /// the model stopped at its token limit, not at the end of its answer
     pub cut: bool,
+    /// where the model server says it ran the call (x-nexy-answered-on), when it says
+    pub answered_on: Option<String>,
 }
 
 pub struct Req<'a> {
@@ -128,6 +130,24 @@ pub struct Req<'a> {
     pub schema: Option<&'a Value>,
     pub max_tokens: u32,
     pub on_text: Option<&'a dyn Sink>,
+    /// a model other than the backend's own, and who hears where each call runs
+    pub upstream: Option<&'a Upstream<'a>>,
+}
+
+/// a turn's own model (one of NEXY_ENGINE_MODEL_ALT) and who hears where each of its calls runs, as
+/// the model server says in x-nexy-answered-on (Nexy Cloud's model network)
+#[derive(Default)]
+pub struct Upstream<'a> {
+    pub model: Option<&'a str>,
+    pub route: Option<&'a (dyn Fn(&str) + Sync)>,
+    /// Nexy's x-nexy-ticket for this turn, passed on with each model call untouched (Nexy Cloud's
+    /// model network checks it to bill the turn's account; the engine never reads it)
+    pub ticket: Option<&'a str>,
+}
+
+/// A ticket as Nexy may send one: short, and only base64url characters and dots.
+pub fn ticket_ok(t: &str) -> bool {
+    !t.is_empty() && t.len() <= 512 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
 pub trait Sink {
@@ -164,6 +184,14 @@ fn lines(
         return Err("model stream broke: it ended before the answer finished".into());
     }
     Ok(())
+}
+
+/// a short word from the model server's x-nexy-answered-on header ("boost", "own1"), else none
+fn answered_on(resp: &ureq::Response) -> Option<String> {
+    resp.header("x-nexy-answered-on")
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && v.len() <= 16 && v.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .map(String::from)
 }
 
 pub struct Backend {
@@ -243,12 +271,19 @@ impl Backend {
     }
 
     fn post(&self, path: &str, body: Value) -> Result<ureq::Response, String> {
+        self.post_with(path, body, None)
+    }
+
+    fn post_with(&self, path: &str, body: Value, ticket: Option<&str>) -> Result<ureq::Response, String> {
         let mut r = self
             .agent
             .post(&format!("{}{path}", self.url))
             .set("content-type", "application/json");
         if let Some(k) = &self.key {
             r = r.set("authorization", &format!("Bearer {k}"));
+        }
+        if let Some(t) = ticket.filter(|t| ticket_ok(t)) {
+            r = r.set("x-nexy-ticket", t);
         }
         match r.send_json(body) {
             Ok(resp) => Ok(resp),
@@ -261,6 +296,15 @@ impl Backend {
             }
             Err(e) => Err(format!("model server unreachable: {e}")),
         }
+    }
+
+    /// where the model server ran this call, told to the turn's listener as soon as it is known
+    fn routed(&self, req: &Req, resp: &ureq::Response) -> Option<String> {
+        let on = answered_on(resp);
+        if let (Some(o), Some(f)) = (&on, req.upstream.and_then(|u| u.route)) {
+            f(o);
+        }
+        on
     }
 
     fn chat_with(&self, req: &Req, caps: &Caps) -> Result<Reply, String> {
@@ -277,7 +321,7 @@ impl Backend {
     fn openai_chat(&self, req: &Req, caps: &Caps) -> Result<Reply, String> {
         let think = caps.think_off;
         let mut body = json!({
-            "model": self.model, "messages": req.messages, "max_tokens": caps.max_tokens(req.max_tokens),
+            "model": req.upstream.and_then(|u| u.model).unwrap_or(&self.model), "messages": req.messages, "max_tokens": caps.max_tokens(req.max_tokens),
             "temperature": 0.2, "presence_penalty": 0, "frequency_penalty": 0, "stream": false,
         });
         if matches!(think, ThinkOff::TemplateKwargs | ThinkOff::Both) {
@@ -298,7 +342,9 @@ impl Backend {
             let mut r = Reply::default();
             let mut calls: Vec<(String, String)> = Vec::new();
             let end = |v: &Value| !v["choices"][0]["finish_reason"].is_null();
-            lines(self.post("/v1/chat/completions", body)?, end, |v| {
+            let resp = self.post_with("/v1/chat/completions", body, req.upstream.and_then(|u| u.ticket))?;
+            r.answered_on = self.routed(req, &resp);
+            lines(resp, end, |v| {
                 if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
                     r.prompt_tokens = u["prompt_tokens"].as_u64().unwrap_or(0);
                     r.completion_tokens = u["completion_tokens"].as_u64().unwrap_or(0);
@@ -330,8 +376,9 @@ impl Backend {
                 .collect();
             return Ok(r);
         }
-        let v: Value = self
-            .post("/v1/chat/completions", body)?
+        let resp = self.post_with("/v1/chat/completions", body, req.upstream.and_then(|u| u.ticket))?;
+        let on = self.routed(req, &resp);
+        let v: Value = resp
             .into_json()
             .map_err(|e| format!("model reply unreadable: {e}"))?;
         let msg = &v["choices"][0]["message"];
@@ -342,6 +389,7 @@ impl Backend {
             completion_tokens: v["usage"]["completion_tokens"].as_u64().unwrap_or(0),
             secs: 0.0,
             cut: v["choices"][0]["finish_reason"] == "length",
+            answered_on: on,
         })
     }
 
@@ -354,7 +402,7 @@ impl Backend {
             options["num_ctx"] = json!(caps.num_ctx);
         }
         let mut body = json!({
-            "model": self.model, "messages": ollama_messages(req.messages),
+            "model": req.upstream.and_then(|u| u.model).unwrap_or(&self.model), "messages": ollama_messages(req.messages),
             "options": options, "stream": false,
         });
         match caps.think_off {
@@ -377,7 +425,7 @@ impl Backend {
             body["stream"] = json!(true);
             let mut r = Reply::default();
             lines(
-                self.post("/api/chat", body)?,
+                self.post_with("/api/chat", body, req.upstream.and_then(|u| u.ticket))?,
                 |v| v["done"] == true,
                 |v| {
                     let msg = &v["message"];
@@ -407,6 +455,7 @@ impl Backend {
             completion_tokens: v["eval_count"].as_u64().unwrap_or(0),
             secs: 0.0,
             cut: v["done_reason"] == "length",
+            answered_on: None,
         })
     }
 
@@ -451,6 +500,7 @@ impl Backend {
                 schema: None,
                 max_tokens: 256,
                 on_text: None,
+                upstream: None,
             },
             caps,
         )
@@ -512,6 +562,7 @@ impl Backend {
                     schema: None,
                     max_tokens: 256,
                     on_text: None,
+                    upstream: None,
                 },
                 &caps,
             )
@@ -533,6 +584,7 @@ impl Backend {
                     schema: Some(&schema),
                     max_tokens: 128,
                     on_text: None,
+                    upstream: None,
                 },
                 &caps,
             )
@@ -550,6 +602,7 @@ impl Backend {
                 schema: None,
                 max_tokens: 200,
                 on_text: None,
+                upstream: None,
             },
             &caps,
         ) {

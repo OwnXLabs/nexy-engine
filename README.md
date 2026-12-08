@@ -66,6 +66,10 @@ tools work natively) and keeps the answer in `caps.json`. For a model that count
   before the model answers. Links in a message are always read first. With `"stream": true` the
   reply streams as server-sent events as the model writes it; tool calls and reasoning are held
   back, tool use shows as `: tool <name>` comments, and the last event carries `usage` and `nexy`.
+  `"upstream_model"` runs the turn on another model name the server offers in `NEXY_ENGINE_MODEL_ALT`
+  (comma separated; any other is `400`). When the model server says where it ran the answer
+  (an `x-nexy-answered-on` header), `nexy.answered_on` carries it, and a streamed reply says it as
+  each model call is answered, in a `: route <where>` comment.
 - `POST /v1/responses` and `GET /v1/uhp`: the [Unified Harness Protocol](https://unifiedharnessprotocol.org)
   (core class, version 2026-10-19). Each bot is a harness.
 - `/api/sessions`, `/api/jobs`: history and scheduled tasks (routines). A schedule is `every 30m`,

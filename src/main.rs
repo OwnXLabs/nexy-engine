@@ -12,6 +12,7 @@ mod sandbox;
 #[path = "sandbox_none.rs"]
 mod sandbox;
 mod scheduler;
+mod search;
 mod server;
 mod store;
 mod tools;
@@ -254,6 +255,7 @@ fn ask(app: &App, args: &[String]) -> i32 {
             cancel: None,
             progress: None,
             on_text: None,
+            upstream: None,
         },
     ) {
         Ok(t) => {
@@ -436,6 +438,7 @@ mod probe_tests {
                     cancel: None,
                     progress: None,
                     on_text: None,
+                    upstream: None,
                 },
             )
             .unwrap();

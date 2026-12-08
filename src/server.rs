@@ -209,6 +209,9 @@ struct ChatBody {
     /// the owner's zone, e.g. "Asia/Manila": clock times in new routines are read in it
     #[serde(default)]
     tz: Option<String>,
+    /// the model this turn runs on, one of NEXY_ENGINE_MODEL_ALT; absent, the engine's own
+    #[serde(default)]
+    upstream_model: Option<String>,
 }
 
 async fn chat(
@@ -274,6 +277,18 @@ async fn chat(
         Err(e) => return err(StatusCode::BAD_REQUEST, &e),
     };
     let outside = context.as_deref().is_some_and(|c| !c.trim().is_empty()) && !body.context_clean;
+    let model = body.upstream_model.filter(|m| !m.is_empty());
+    if model
+        .as_ref()
+        .is_some_and(|m| !app.cfg.model_alt.contains(m))
+    {
+        return err(StatusCode::BAD_REQUEST, "that model is not offered here");
+    }
+    let ticket = headers
+        .get("x-nexy-ticket")
+        .and_then(|v| v.to_str().ok())
+        .filter(|t| crate::model::ticket_ok(t))
+        .map(String::from);
     let a = app.clone();
     let s2 = session.clone();
     let research = body.research;
@@ -282,7 +297,13 @@ async fn chat(
     let id = format!("chatcmpl-{created}");
     let turn = move |on_text: Option<&dyn Fn(&str)>,
                      progress: Option<&agent::Progress>,
-                     cancel: Option<&AtomicBool>| {
+                     cancel: Option<&AtomicBool>,
+                     route: Option<&(dyn Fn(&str) + Sync)>| {
+        let up = crate::model::Upstream {
+            model: model.as_deref(),
+            route,
+            ticket: ticket.as_deref(),
+        };
         agent::run(
             &a,
             &bot,
@@ -299,6 +320,7 @@ async fn chat(
                 cancel,
                 progress,
                 on_text,
+                upstream: Some(&up),
             },
         )
     };
@@ -325,7 +347,14 @@ async fn chat(
             let text = |t: &str| send(sse(&chunk(json!({"content": t}), Value::Null)));
             let progress =
                 |c: &crate::model::RawCall, _: &str| send(format!(": tool {}\n\n", c.name));
-            let (_, finish, extra) = outcome(Ok(turn(Some(&text), Some(&progress), Some(&gone))));
+            // where each model call runs, as the model server says: the client shows it while it waits
+            let route = |on: &str| send(format!(": route {on}\n\n"));
+            let (_, finish, extra) = outcome(Ok(turn(
+                Some(&text),
+                Some(&progress),
+                Some(&gone),
+                Some(&route),
+            )));
             eprintln!(
                 "{}",
                 turn_line(&session, &bot_log, started.elapsed(), finish, &extra)
@@ -352,7 +381,7 @@ async fn chat(
             .into_response();
     }
 
-    let res = tokio::task::spawn_blocking(move || turn(None, None, None)).await;
+    let res = tokio::task::spawn_blocking(move || turn(None, None, None, None)).await;
     let (content, finish, extra) = outcome(res.map_err(|e| e.to_string()));
     eprintln!(
         "{}",
@@ -370,7 +399,7 @@ fn outcome(res: Result<Result<agent::Turn, String>, String>) -> (String, &'stati
         Ok(Ok(t)) => (
             t.reply.clone(),
             if t.cut { "length" } else { "stop" },
-            json!({"steps": t.steps, "tools": t.tools, "mode": t.mode,
+            json!({"steps": t.steps, "tools": t.tools, "mode": t.mode, "answered_on": t.answered_on,
             "usage": {"prompt_tokens": t.prompt_tokens, "completion_tokens": t.completion_tokens}}),
         ),
         Ok(Err(e)) | Err(e) => (String::new(), "error", json!({"error": e})),
@@ -1203,6 +1232,135 @@ pub(crate) mod tests {
         }
     }
 
+    /// Nexy's x-nexy-ticket reaches every model call of the turn unchanged; a malformed one is dropped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_turns_ticket_goes_with_its_model_calls() {
+        use axum::routing::post;
+        async fn openai(h: axum::http::HeaderMap) -> String {
+            let t = h.get("x-nexy-ticket").and_then(|v| v.to_str().ok()).unwrap_or("none").to_string();
+            serde_json::json!({"choices": [{"index": 0, "finish_reason": "stop",
+                "message": {"role": "assistant", "content": format!("ticket {t}")}}]})
+            .to_string()
+        }
+        let ml = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model = format!("http://{}", ml.local_addr().unwrap());
+        tokio::spawn(axum::serve(ml, axum::Router::new().route("/v1/chat/completions", post(openai))).into_future());
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let mut app = with_bot(test_app(port));
+        app.cfg.data_dir = std::env::temp_dir().join(format!("nexy-ticket-{}", std::process::id()));
+        app.backend = crate::model::Backend::new(&model, "m", None);
+        *app.backend.caps.write().unwrap() = crate::model::Caps { probed_at: 1, ..Default::default() };
+        let srv = tokio::spawn(axum::serve(l, super::router(std::sync::Arc::new(app))).into_future());
+        let res = tokio::task::spawn_blocking(move || {
+            let ask = |ticket: Option<&str>| -> String {
+                let mut r = ureq::post(&format!("http://127.0.0.1:{port}/v1/chat/completions"));
+                if let Some(t) = ticket {
+                    r = r.set("x-nexy-ticket", t);
+                }
+                let v: serde_json::Value = serde_json::from_str(
+                    &r.send_json(serde_json::json!({"messages": [{"role": "user", "content": "hi"}]})).unwrap().into_string().unwrap(),
+                )
+                .unwrap();
+                v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string()
+            };
+            assert_eq!(ask(Some("u01.1763.c2lnbmF0dXJl")), "ticket u01.1763.c2lnbmF0dXJl");
+            assert_eq!(ask(None), "ticket none");
+            assert_eq!(ask(Some("u01 1763;x")), "ticket none", "a malformed ticket is dropped");
+        })
+        .await;
+        srv.abort();
+        res.unwrap();
+    }
+
+    /// A turn may ask for one of NEXY_ENGINE_MODEL_ALT: the model server gets that name, and where it
+    /// says it ran the answer (x-nexy-answered-on) is reported. Any other name is refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_runs_on_an_offered_model_and_says_where() {
+        use axum::routing::post;
+        async fn openai(axum::Json(b): axum::Json<serde_json::Value>) -> axum::response::Response {
+            use axum::response::IntoResponse;
+            let m = b["model"].as_str().unwrap_or("").to_string();
+            let on = if m == "m+own1" { "own1" } else { "local" };
+            let msg = serde_json::json!({"choices": [{"index": 0, "finish_reason": "stop",
+                "message": {"role": "assistant", "content": format!("ran on {m}")}}]});
+            if b["stream"] == true {
+                let c = serde_json::json!({"choices": [{"index": 0, "delta": {"content": format!("ran on {m}")}, "finish_reason": "stop"}]});
+                return (
+                    [("x-nexy-answered-on", on)],
+                    format!("data: {c}\n\ndata: [DONE]\n\n"),
+                )
+                    .into_response();
+            }
+            ([("x-nexy-answered-on", on)], msg.to_string()).into_response()
+        }
+        let ml = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model = format!("http://{}", ml.local_addr().unwrap());
+        tokio::spawn(
+            axum::serve(
+                ml,
+                axum::Router::new().route("/v1/chat/completions", post(openai)),
+            )
+            .into_future(),
+        );
+
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let mut app = with_bot(test_app(port));
+        app.cfg.model_alt = vec!["m+own1".into()];
+        app.cfg.data_dir = std::env::temp_dir().join(format!("nexy-alt-{}", std::process::id()));
+        app.backend = crate::model::Backend::new(&model, "m", None);
+        *app.backend.caps.write().unwrap() = crate::model::Caps {
+            probed_at: 1,
+            ..Default::default()
+        };
+        let srv =
+            tokio::spawn(axum::serve(l, super::router(std::sync::Arc::new(app))).into_future());
+        let res = tokio::task::spawn_blocking(move || {
+            let ask = |alt: Option<&str>, stream: bool| -> Result<(String, serde_json::Value), u16> {
+                let mut b = serde_json::json!({"messages": [{"role": "user", "content": "hi"}], "stream": stream});
+                if let Some(a) = alt {
+                    b["upstream_model"] = a.into();
+                }
+                let r = ureq::post(&format!("http://127.0.0.1:{port}/v1/chat/completions"))
+                    .send_json(b)
+                    .map_err(|e| match e {
+                        ureq::Error::Status(c, _) => c,
+                        _ => 0,
+                    })?;
+                let body = r.into_string().unwrap();
+                if !stream {
+                    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    return Ok((v["choices"][0]["message"]["content"].as_str().unwrap_or("").into(), v["nexy"]["answered_on"].clone()));
+                }
+                let data: Vec<serde_json::Value> = body
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("data: "))
+                    .filter(|d| *d != "[DONE]")
+                    .map(|d| serde_json::from_str(d).unwrap())
+                    .collect();
+                let text: String = data.iter().filter_map(|v| v["choices"][0]["delta"]["content"].as_str()).collect();
+                // said as the call is answered, before the reply: a ": route <where>" comment
+                let route = body.lines().find_map(|l| l.strip_prefix(": route "));
+                let on = data.last().unwrap()["nexy"]["answered_on"].clone();
+                assert_eq!(route, on.as_str(), "{body}");
+                Ok((text, on))
+            };
+            for stream in [false, true] {
+                let (t, on) = ask(Some("m+own1"), stream).unwrap();
+                assert!(t.contains("ran on m+own1"), "{t}");
+                assert_eq!(on, "own1", "stream={stream}");
+                let (t, on) = ask(None, stream).unwrap();
+                assert!(t.contains("ran on m") && !t.contains("own1"), "{t}");
+                assert_eq!(on, "local");
+                assert_eq!(ask(Some("other"), stream).unwrap_err(), 400, "a model not offered is refused");
+            }
+        })
+        .await;
+        srv.abort();
+        res.unwrap();
+    }
+
     /// A model server killed mid-answer whose stream still ended cleanly: without the
     /// model's own end marker the turn is a broken one (the owner is offered Continue), never an
     /// answer that looks whole.
@@ -1258,6 +1416,7 @@ pub(crate) mod tests {
                 model_url: "http://127.0.0.1:9".into(),
                 model: "m".into(),
                 model_key: None,
+                model_alt: Vec::new(),
                 searxng_url: None,
                 data_dir: std::env::temp_dir(),
                 packs_dir: std::env::temp_dir(),

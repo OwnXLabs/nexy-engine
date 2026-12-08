@@ -505,6 +505,7 @@ async fn create(
                 cancel: Some(&t.cancel),
                 progress: Some(&progress),
                 on_text: None,
+                upstream: None,
             },
         );
         t.finish(res);

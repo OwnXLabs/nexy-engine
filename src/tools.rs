@@ -32,11 +32,18 @@ pub const ALL: &[Tool] = &[
         name: "web_search",
         external: true,
         desc: "Search the web for current facts: news, prices, reviews, people, products, anything recent. Returns titles, links and snippets.",
-        params: &[Param {
-            name: "query",
-            kind: "string",
-            desc: "what to search for",
-        }],
+        params: &[
+            Param {
+                name: "query",
+                kind: "string",
+                desc: "what to search for",
+            },
+            Param {
+                name: "recent",
+                kind: "string?",
+                desc: "only results from the last \"day\", \"week\", \"month\" or \"year\"; leave out when age does not matter",
+            },
+        ],
     },
     Tool {
         name: "read_page",
@@ -258,6 +265,22 @@ const LEADS: &[&str] = &[
     "find out ",
     "google ",
     "tell me ",
+    "give me ",
+    "show me ",
+    "do you know ",
+    "i want to know ",
+];
+// Question openers a search engine matches as words ("what are the top ..." finds pages about "top").
+const OPENERS: &[&str] = &[
+    "what are the ",
+    "what is the ",
+    "what's the ",
+    "whats the ",
+    "what are ",
+    "what is ",
+    "what's ",
+    "which are the ",
+    "which is the ",
 ];
 
 pub fn query(text: &str) -> String {
@@ -281,6 +304,13 @@ pub fn query(text: &str) -> String {
             None => break,
         }
     }
+    let l = q.to_lowercase();
+    if let Some(p) = OPENERS.iter().find(|p| l.starts_with(*p)) {
+        // only when enough words are left to search on
+        if q[p.len()..].split_whitespace().count() >= 3 {
+            q = q[p.len()..].trim_start().to_string();
+        }
+    }
     let q: Vec<&str> = q.split_whitespace().take(16).collect();
     q.join(" ")
         .trim_end_matches(['.', '?', '!', ':'])
@@ -291,6 +321,30 @@ fn host(url: &str) -> Option<(&str, &str)> {
     let rest = url.split_once("://")?.1;
     let (h, path) = rest.split_once('/').unwrap_or((rest, ""));
     Some((h.trim_start_matches("www."), path))
+}
+
+/// a site's own front page, not a search engine's
+fn front_page(url: &str) -> bool {
+    !content_page(url)
+        && host(url).is_some_and(|(h, path)| {
+            path.trim_end_matches('/').is_empty()
+                && ![
+                    "google.",
+                    "bing.",
+                    "duckduckgo.",
+                    "yahoo.",
+                    "ask.com",
+                    "qwant.",
+                    "brave.com",
+                    "youtube.",
+                    "facebook.",
+                    "instagram.",
+                    "x.com",
+                    "twitter.",
+                ]
+                .iter()
+                .any(|p| h.starts_with(p) || h.contains(&format!(".{p}")))
+        })
 }
 
 fn content_page(url: &str) -> bool {
@@ -318,6 +372,39 @@ fn content_page(url: &str) -> bool {
     })
 }
 
+/// The search to run before the first answer, as the model wrote it: the reply to WRITE_SEARCH, a JSON
+/// object {"query": "...", "recent": "day"}. A reply that is not one (a thinking model's notes, a refusal,
+/// an empty query) is None, and the turn searches on the message itself.
+pub fn written_search(reply: &str) -> Option<RawCall> {
+    let reply = match reply.rfind("</think>") {
+        Some(i) => &reply[i + "</think>".len()..],
+        None => reply,
+    };
+    let (a, b) = (reply.find('{')?, reply.rfind('}')?);
+    let v: Value = serde_json::from_str(reply.get(a..=b)?).ok()?;
+    let q = v["query"]
+        .as_str()?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if q.is_empty() || q.len() > 200 {
+        return None;
+    }
+    let mut args = json!({ "query": q });
+    if let Some(r) = recent(v["recent"].as_str().unwrap_or("")) {
+        args["recent"] = json!(r);
+    }
+    Some(RawCall {
+        name: "web_search".into(),
+        args,
+    })
+}
+
+/// whether the turn starts with a search (not with links the message gives, which are read instead)
+pub fn searches_first(text: &str, offered: &[&Tool], search: bool) -> bool {
+    search && offered.iter().any(|t| t.name == "web_search") && links(text, READ_AHEAD).is_empty()
+}
+
 pub fn plan(text: &str, offered: &[&Tool], search: bool) -> Vec<RawCall> {
     let has = |n: &str| offered.iter().any(|t| t.name == n);
     let urls = links(text, READ_AHEAD);
@@ -335,6 +422,8 @@ pub fn follow(done: &RawCall, out: &str, offered: &[&Tool]) -> Vec<RawCall> {
     if done.name != "web_search" || !offered.iter().any(|t| t.name == "read_page") {
         return Vec::new();
     }
+    // a search for recent results reads news sites' front pages too: that is where the day's headlines are
+    let fronts = recent(done.args["recent"].as_str().unwrap_or("")).is_some();
     let mut seen: Vec<&str> = Vec::new();
     let mut calls = Vec::new();
     for block in out.split("\n\n") {
@@ -342,7 +431,7 @@ pub fn follow(done: &RawCall, out: &str, offered: &[&Tool]) -> Vec<RawCall> {
             continue;
         };
         let Some((h, _)) = host(url) else { continue };
-        if content_page(url) && !seen.contains(&h) {
+        if (content_page(url) || fronts && front_page(url)) && !seen.contains(&h) {
             seen.push(h);
             calls.push(call("read_page", "url", url));
             if calls.len() >= READ_AHEAD {
@@ -812,7 +901,7 @@ pub fn run(tool: &Tool, args: &Value, cx: &Ctx) -> Result<String, String> {
     cx.used.borrow_mut().push(tool.name);
     let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
     let out = match tool.name {
-        "web_search" => web_search(cx.searxng, &s("query")),
+        "web_search" => web_search(cx.searxng, &s("query"), recent(&s("recent"))),
         "read_page" => read_page(&s("url"))
             .or_else(|e| rendered(&s("url")).ok_or(e))
             .map(|t| {
@@ -992,13 +1081,24 @@ pub fn over_limit(tool: &str, done: usize) -> Option<String> {
     (done >= max).then(|| format!("error: {tool} is limited to {max} per answer and that many have run. Answer now with what you found; do not call it again."))
 }
 
-fn web_search(base: Option<&str>, q: &str) -> Result<String, String> {
+/// a time limit the search engine knows ("day", "week", "month", "year"); anything else is none
+pub fn recent(s: &str) -> Option<&'static str> {
+    ["day", "week", "month", "year"]
+        .into_iter()
+        .find(|r| s.trim().eq_ignore_ascii_case(r))
+}
+
+fn web_search(base: Option<&str>, q: &str, recent: Option<&str>) -> Result<String, String> {
     let base = base.ok_or("web search isn't on this computer yet")?;
-    let v: Value = agent()
+    let mut req = agent()
         .get(&format!("{base}/search"))
         .query("q", q)
         .query("format", "json")
-        .query("safesearch", "1")
+        .query("safesearch", "1");
+    if let Some(r) = recent {
+        req = req.query("time_range", r);
+    }
+    let v: Value = req
         .call()
         .map_err(|e| format!("search failed: {e}"))?
         .into_json()
@@ -1256,6 +1356,7 @@ mod tests {
                     cancel: None,
                     progress: None,
                     on_text: None,
+                    upstream: None,
                 },
             )
         })
@@ -1327,6 +1428,7 @@ mod tests {
                         cancel: None,
                         progress: None,
                         on_text: None,
+                        upstream: None,
                     },
                 )
             })
@@ -1334,7 +1436,11 @@ mod tests {
             .unwrap()
             .unwrap();
             let seen = SEEN.lock().unwrap();
-            let req = seen.first().expect("the model was asked");
+            // the answering request: the one that writes the search offers no tools
+            let req = seen
+                .iter()
+                .find(|r| r.get("tools").is_some_and(|t| !t.is_null()))
+                .expect("the model was asked");
             let offered: Vec<&str> = req["tools"]
                 .as_array()
                 .map(|a| {
@@ -1465,7 +1571,22 @@ mod tests {
     fn derives_search_queries() {
         assert_eq!(
             query("Search the web: what is the latest stable NixOS release? Give the source link."),
-            "what is the latest stable NixOS release"
+            "latest stable NixOS release"
+        );
+        assert_eq!(
+            query("What are the top news headlines today?"),
+            "top news headlines today"
+        );
+        assert_eq!(
+            query("Can you tell me what's the weather in Manila this week?"),
+            "weather in Manila this week"
+        );
+        // too little left to search on: the question stays whole
+        assert_eq!(query("What is Bitcoin?"), "What is Bitcoin");
+        assert_eq!(query("What is the Own1?"), "What is the Own1");
+        assert_eq!(
+            query("Who won the F1 race this weekend?"),
+            "Who won the F1 race this weekend"
         );
         assert_eq!(
             query("Please look up bitcoin price today"),
@@ -1477,6 +1598,172 @@ mod tests {
             ),
             "Find a CRM under $99 a month for a small team and say what reviews say"
         );
+    }
+
+    #[test]
+    fn reads_the_search_the_model_wrote() {
+        let c = written_search(r#"{"query": "New York City news", "recent": "week"}"#).unwrap();
+        assert_eq!(
+            (c.name.as_str(), &c.args["query"], &c.args["recent"]),
+            ("web_search", &json!("New York City news"), &json!("week"))
+        );
+        // a thinking model's notes and words around the object are not the search
+        let c = written_search("<think>they mean {\"query\": \"x\"}</think>\nSure: {\"query\": \"Nvidia  news\", \"recent\": \"DAY\"}").unwrap();
+        assert_eq!(
+            (&c.args["query"], &c.args["recent"]),
+            (&json!("Nvidia news"), &json!("day"))
+        );
+        // "any" and anything unknown is no time limit
+        for r in ["any", "forever", ""] {
+            let c = written_search(&format!(r#"{{"query": "bitcoin price", "recent": "{r}"}}"#))
+                .unwrap();
+            assert!(c.args.get("recent").is_none(), "{r}");
+        }
+        for bad in [
+            "",
+            "I can't search that.",
+            r#"{"query": ""}"#,
+            r#"{"q": "rice"}"#,
+            "{not json}",
+        ] {
+            assert!(written_search(bad).is_none(), "{bad}");
+        }
+        assert_eq!((recent("Week"), recent("hour")), (Some("week"), None));
+    }
+
+    #[test]
+    fn a_search_for_recent_results_reads_front_pages() {
+        let offered: Vec<&Tool> = ["web_search", "read_page"]
+            .iter()
+            .filter_map(|n| find(n))
+            .collect();
+        let out = "ABC7\nhttps://abc7ny.com/\ns\n\nNBC\nhttps://www.nbcnewyork.com/\ns\n\nYT\nhttps://m.youtube.com/\ns\n\nG\nhttps://www.google.com/";
+        let news = RawCall {
+            name: "web_search".into(),
+            args: json!({"query": "NYC news", "recent": "day"}),
+        };
+        let urls: Vec<String> = follow(&news, out, &offered)
+            .iter()
+            .map(|c| c.args["url"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(urls, ["https://abc7ny.com/", "https://www.nbcnewyork.com/"]);
+        // any other search reads articles only, as before
+        assert!(follow(&call("web_search", "query", "NYC news"), out, &offered).is_empty());
+        // links in the message are read, not searched for
+        assert!(!searches_first(
+            "summarise https://a.example/x",
+            &offered,
+            true
+        ));
+        assert!(searches_first(
+            "what happened nyc yesterday",
+            &offered,
+            true
+        ));
+        assert!(!searches_first(
+            "what happened nyc yesterday",
+            &offered,
+            false
+        ));
+    }
+
+    static ASKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    /// The model writes the first search and its time limit reaches the search engine; a reply that is
+    /// not a search leaves the turn searching on the message, as before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_model_writes_the_first_search() {
+        async fn chat(axum::Json(b): axum::Json<Value>) -> String {
+            let system = b["messages"][0]["content"].as_str().unwrap_or("");
+            let last = b["messages"]
+                .as_array()
+                .and_then(|m| m.last())
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or("");
+            let content = if system.starts_with("You write web searches") {
+                assert!(system.contains("Today is "), "{system}");
+                if last.contains("nyc") {
+                    r#"{"query": "New York City news", "recent": "week"}"#
+                } else {
+                    "no idea"
+                }
+            } else {
+                "Here is the news."
+            };
+            json!({"choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": content}}]}).to_string()
+        }
+        async fn search(
+            axum::extract::Query(q): axum::extract::Query<
+                std::collections::HashMap<String, String>,
+            >,
+        ) -> String {
+            ASKED.lock().unwrap().push(format!(
+                "{} | {}",
+                q.get("q").cloned().unwrap_or_default(),
+                q.get("time_range").cloned().unwrap_or_default()
+            ));
+            json!({"results": []}).to_string()
+        }
+        let serve = |r: axum::Router| async move {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let at = format!("http://{}", l.local_addr().unwrap());
+            tokio::spawn(axum::serve(l, r).into_future());
+            at
+        };
+        let model =
+            serve(axum::Router::new().route("/v1/chat/completions", axum::routing::post(chat)))
+                .await;
+        let searx = serve(axum::Router::new().route("/search", axum::routing::get(search))).await;
+        for (text, want) in [
+            ("what happened nyc yesterday", "New York City news | week"),
+            // not a search: the message itself, as before
+            ("what is the bitcoin price", "what is the bitcoin price | "),
+        ] {
+            ASKED.lock().unwrap().clear();
+            let mut app = with_bot(test_app(9));
+            let bot = app.bots.get_mut("nexy").unwrap();
+            bot.tools = vec!["web_search".into(), "read_page".into()];
+            (bot.max_steps, bot.max_tokens, bot.max_secs) = (2, 64, 60);
+            app.cfg.searxng_url = Some(searx.clone());
+            app.backend = crate::model::Backend::new(&model, "m", None);
+            *app.backend.caps.write().unwrap() = crate::model::Caps {
+                mode: crate::model::Mode::Native,
+                native_tools: true,
+                probed_at: 1,
+                ..Default::default()
+            };
+            let turn = tokio::task::spawn_blocking(move || {
+                let bot = app.bots.get("nexy").unwrap().clone();
+                crate::agent::run(
+                    &app,
+                    &bot,
+                    crate::agent::Input {
+                        user: "a",
+                        session: text,
+                        text,
+                        context: None,
+                        outside: false,
+                        owner: true,
+                        research: Some(true),
+                        tz: jiff::tz::TimeZone::UTC,
+                        workspace: None,
+                        cancel: None,
+                        progress: None,
+                        on_text: None,
+                        upstream: None,
+                    },
+                )
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(turn.reply, "Here is the news.");
+            assert_eq!(
+                ASKED.lock().unwrap().first().map(String::as_str),
+                Some(want),
+                "{text}"
+            );
+        }
     }
 
     #[test]
