@@ -12,6 +12,7 @@ mod sandbox;
 #[path = "sandbox_none.rs"]
 mod sandbox;
 mod scheduler;
+mod search;
 mod server;
 mod store;
 mod tools;

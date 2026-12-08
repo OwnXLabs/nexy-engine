@@ -215,11 +215,8 @@ pub fn run(app: &App, bot: &Bot, input: Input) -> Result<Turn, String> {
         progress: input.progress,
     };
 
-    let mut queue = tools::plan(
-        input.text,
-        &tools,
-        input.research.unwrap_or(bot.search_first),
-    );
+    // a search the model writes (search.rs), or the links the message gives
+    let mut queue = crate::search::first(app, bot, &input, &tools, &msgs, &mut r.turn);
     let mut n = 0;
     while let Some(c) = (!queue.is_empty()).then(|| queue.remove(0)) {
         let out = r.invoke(&c)?;
