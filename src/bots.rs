@@ -19,6 +19,20 @@ pub struct Bot {
     pub max_secs: u64,
     #[serde(default)]
     pub search_first: bool,
+    /// The tool whose success ends the turn, with no model call after it. The builder's job is done when its page
+    /// is saved; asked again, it wrote the whole page a second time in 12 of 15 builds and then one more call
+    /// only to say so: twice the paid output and twice the wait (Nexy Cloud, 9 Dec 2026).
+    #[serde(default)]
+    pub done_after: Option<String>,
+}
+
+/// The turn's last words when the tool named in `done_after` has just succeeded; None to go on.
+pub fn done(bot: &Bot, results: &[(String, &crate::model::RawCall, String)]) -> Option<String> {
+    let t = bot.done_after.as_deref()?;
+    results
+        .iter()
+        .find(|(_, c, out)| c.name == t && out.starts_with("wrote "))
+        .map(|(_, _, out)| format!("Done: {out}."))
 }
 
 fn default_secs() -> u64 {
@@ -30,6 +44,20 @@ fn default_steps() -> usize {
 }
 fn default_tokens() -> u32 {
     1024
+}
+
+/// End the turn here with these words: kept in the session, sent to whoever is listening, and returned.
+pub fn end(
+    store: &crate::store::Store,
+    stream: &crate::protocol::Stream,
+    session: &str,
+    text: String,
+    mut turn: crate::agent::Turn,
+) -> Result<crate::agent::Turn, String> {
+    store.append(session, "assistant", &text, None).map_err(|e| e.to_string())?;
+    stream.answer(&text);
+    turn.reply = text;
+    Ok(turn)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -78,6 +106,18 @@ pub fn load(dir: &Path) -> Result<HashMap<String, Bot>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_bot_is_done_when_its_named_tool_has_succeeded_and_only_then() {
+        let call = |name: &str| crate::model::RawCall { name: name.into(), args: serde_json::json!({}) };
+        let mut b: Bot = toml::from_str("name = \"builder\"\ntools = [\"write_file\"]\ndone_after = \"write_file\"").unwrap();
+        let (w, r) = (call("write_file"), call("read_page"));
+        assert_eq!(done(&b, &[("s0c0".into(), &w, "wrote index.html".into())]).as_deref(), Some("Done: wrote index.html."));
+        assert_eq!(done(&b, &[("s0c0".into(), &w, "could not write: path outside the workspace".into())]), None);
+        assert_eq!(done(&b, &[("s0c0".into(), &r, "wrote nothing".into())]), None);
+        b.done_after = None;
+        assert_eq!(done(&b, &[("s0c0".into(), &w, "wrote index.html".into())]), None);
+    }
+
     use super::*;
 
     #[test]

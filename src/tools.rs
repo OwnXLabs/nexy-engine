@@ -1132,7 +1132,10 @@ fn search_once(base: &str, q: &str, recent: Option<&str>, news: bool) -> Result<
 fn web_search(base: Option<&str>, q: &str, recent: Option<&str>) -> Result<String, String> {
     let base = base.ok_or("web search isn't on this computer yet")?;
     let mut lines = Vec::new();
-    if matches!(recent, Some("day" | "week")) {
+    // only where it is switched on (NEXY_ENGINE_NEWS_FIRST=1): on Nexy Cloud's search the news engine answered
+    // "new york city news" with celebrity pieces while the ordinary one gave the city's news sites
+    let news = std::env::var("NEXY_ENGINE_NEWS_FIRST").as_deref() == Ok("1");
+    if news && matches!(recent, Some("day" | "week")) {
         lines = search_once(base, q, recent, true).unwrap_or_default();
         lines.truncate(3);
     }

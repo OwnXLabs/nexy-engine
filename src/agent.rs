@@ -331,6 +331,9 @@ pub fn run(app: &App, bot: &Bot, input: Input) -> Result<Turn, String> {
                     results.push((format!("s{step}c{i}"), c, r.invoke(c)?));
                 }
                 record(mode, &mut msgs, &reply.content, &results);
+                if let Some(text) = crate::bots::done(bot, &results) {
+                    return crate::bots::end(store, &stream, input.session, text, r.turn);
+                }
             }
             Err(why) if !repaired => {
                 repaired = true;
@@ -448,6 +451,7 @@ mod tests {
             max_tokens: 1024,
             max_secs: 60,
             search_first: false,
+            done_after: None,
         };
         for mode in [Mode::Text, Mode::Json] {
             let n = system_prompt(&bot, mode, &all, &jiff::tz::TimeZone::UTC)["content"]

@@ -944,6 +944,7 @@ pub(crate) mod tests {
                 max_tokens: 1,
                 max_secs: 1,
                 search_first: false,
+            done_after: None,
             },
         );
         app
