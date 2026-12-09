@@ -35,6 +35,8 @@ pub struct App {
     pub bots: HashMap<String, bots::Bot>,
     pub default_bot: String,
     pub probe_tried: AtomicI64,
+    /// a test of the model is running now
+    pub probing: std::sync::atomic::AtomicBool,
     pub tasks: uhp::Tasks,
 }
 
@@ -91,6 +93,7 @@ fn build_with(cfg: config::Config) -> Result<App, String> {
         bots,
         default_bot,
         probe_tried: AtomicI64::new(0),
+        probing: std::sync::atomic::AtomicBool::new(false),
         tasks: uhp::Tasks::default(),
     })
 }
@@ -117,6 +120,8 @@ fn probe(app: &App) -> Result<model::Caps, String> {
 }
 
 const PROBE_RETRY_SECS: i64 = 30;
+/// how long a turn waits for a test of the model that is already running
+const PROBE_WAIT_SECS: u64 = 45;
 
 pub fn ensure_probed(app: &App) -> bool {
     // probing off: the abilities are as stated at start, and the model is never tested
@@ -131,7 +136,14 @@ pub fn ensure_probed(app: &App) -> bool {
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
     {
-        return false;
+        // The model is being tested right now (the test starts with the engine): this turn waits for its answer.
+        // A first question asked meanwhile ran on the untested defaults: the model's thinking was left on, the
+        // search it was asked to write came back empty and the question itself was searched (9 Dec 2026).
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(PROBE_WAIT_SECS);
+        while app.probing.load(Ordering::Relaxed) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        return app.backend.caps.read().unwrap().probed_at != 0;
     }
     eprintln!(
         "probing {} ({})...",
@@ -139,7 +151,10 @@ pub fn ensure_probed(app: &App) -> bool {
         app.cfg.model
     );
     let _slot = app.gate.acquire(true);
-    match probe(app) {
+    app.probing.store(true, Ordering::Relaxed);
+    let tested = probe(app);
+    app.probing.store(false, Ordering::Relaxed);
+    match tested {
         Ok(c) => {
             eprintln!(
                 "mode {:?}, native tools {}, json schema {}, {} tok/s",

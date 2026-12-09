@@ -1434,6 +1434,7 @@ pub(crate) mod tests {
             bots: Default::default(),
             default_bot: "nexy".into(),
             probe_tried: Default::default(),
+            probing: Default::default(),
             tasks: Default::default(),
         }
     }

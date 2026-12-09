@@ -1088,8 +1088,8 @@ pub fn recent(s: &str) -> Option<&'static str> {
         .find(|r| s.trim().eq_ignore_ascii_case(r))
 }
 
-fn web_search(base: Option<&str>, q: &str, recent: Option<&str>) -> Result<String, String> {
-    let base = base.ok_or("web search isn't on this computer yet")?;
+/// One search. `news`: the news engines only (SearXNG's news category).
+fn search_once(base: &str, q: &str, recent: Option<&str>, news: bool) -> Result<Vec<String>, String> {
     let mut req = agent()
         .get(&format!("{base}/search"))
         .query("q", q)
@@ -1098,15 +1098,20 @@ fn web_search(base: Option<&str>, q: &str, recent: Option<&str>) -> Result<Strin
     if let Some(r) = recent {
         req = req.query("time_range", r);
     }
+    if news {
+        req = req.query("categories", "news");
+    }
     let v: Value = req
         .call()
         .map_err(|e| format!("search failed: {e}"))?
         .into_json()
         .map_err(|e| format!("search reply unreadable: {e}"))?;
-    let lines: Vec<String> = v["results"]
+    Ok(v["results"]
         .as_array()
         .map(|a| {
             a.iter()
+                // a result with no site in its address cannot be read (one engine sent "http:///go/v1/…")
+                .filter(|r| r["url"].as_str().is_some_and(|u| host(u).is_some()))
                 .take(5)
                 .map(|r| {
                     format!(
@@ -1118,7 +1123,26 @@ fn web_search(base: Option<&str>, q: &str, recent: Option<&str>) -> Result<Strin
                 })
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default())
+}
+
+/// What happened today or this week is asked of the news engines too, and their results come first: the
+/// ordinary ones answered "new york news, last day" with front pages and an article from August, the news ones
+/// with that day's articles (9 Dec 2026). Where there are no news engines the ordinary search stands alone.
+fn web_search(base: Option<&str>, q: &str, recent: Option<&str>) -> Result<String, String> {
+    let base = base.ok_or("web search isn't on this computer yet")?;
+    let mut lines = Vec::new();
+    if matches!(recent, Some("day" | "week")) {
+        lines = search_once(base, q, recent, true).unwrap_or_default();
+        lines.truncate(3);
+    }
+    // the ordinary results as well, after the news ones: the news engines are fresh but can be off the subject
+    for l in search_once(base, q, recent, false).or_else(|e| if lines.is_empty() { Err(e) } else { Ok(Vec::new()) })? {
+        let url = l.lines().nth(1).unwrap_or("");
+        if lines.len() < 6 && !lines.iter().any(|x| x.lines().nth(1) == Some(url)) {
+            lines.push(l);
+        }
+    }
     Ok(if lines.is_empty() {
         "no results".into()
     } else {
@@ -1195,9 +1219,77 @@ fn read_page(url: &str) -> Result<String, String> {
             &mut body,
         )
         .map_err(|e| e.to_string())?;
-        return Ok(html_text(&body));
+        return Ok(dated(&body, &url, crate::store::now()) + &html_text(&body));
     }
     Err("too many redirects".into())
+}
+
+/// The day a page says it was published (YYYY-MM-DD), from the usual places an article carries it.
+pub fn page_date(html: &str) -> Option<String> {
+    const MARKS: [&str; 6] = [
+        "article:published_time",
+        "\"datePublished\"",
+        "itemprop=\"datePublished\"",
+        "name=\"date\"",
+        "name=\"pubdate\"",
+        "<time",
+    ];
+    let head = &html[..html.len().min(400_000)];
+    for m in MARKS {
+        let Some(at) = head.find(m) else { continue };
+        // the date is in the same tag or value: a little before the mark (content="…" may come first) and after
+        let from = head[..at].rfind('<').filter(|i| at - i < 300).unwrap_or(at);
+        let to = (at + 300).min(head.len());
+        let Some(piece) = head.get(from..to) else { continue };
+        let b = piece.as_bytes();
+        for i in 0..b.len().saturating_sub(9) {
+            let d = &b[i..i + 10];
+            let digits = |r: std::ops::Range<usize>| d[r].iter().all(u8::is_ascii_digit);
+            if digits(0..4) && d[4] == b'-' && digits(5..7) && d[7] == b'-' && digits(8..10) && (d[0] == b'1' || d[0] == b'2') {
+                return Some(String::from_utf8_lossy(d).into_owned());
+            }
+        }
+    }
+    None
+}
+
+/// The day in a page's own address, as news sites write it: /2026/08/21/.
+pub fn url_date(url: &str) -> Option<String> {
+    let path = url.split_once("://")?.1.split_once('/')?.1;
+    let parts: Vec<&str> = path.split('/').collect();
+    parts.windows(3).find_map(|w| {
+        let ok = w[0].len() == 4 && w[1].len() == 2 && w[2].len() == 2 && w.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit()));
+        (ok && (w[0].starts_with("19") || w[0].starts_with("20"))).then(|| format!("{}-{}-{}", w[0], w[1], w[2]))
+    })
+}
+
+/// Days from 1970-01-01 to a YYYY-MM-DD day.
+fn day_number(d: &str) -> Option<i64> {
+    let (y, m, day) = (d.get(0..4)?.parse::<i64>().ok()?, d.get(5..7)?.parse::<i64>().ok()?, d.get(8..10)?.parse::<i64>().ok()?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day - 1;
+    Some(era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468)
+}
+
+/// What is put above a page's text: when it was published, and plainly that it is old when it is. A small model
+/// given a page from August for "what happened yesterday" wrote "Yesterday in New York City (August 20)…"
+/// (9 Dec 2026): the page's own date is now the first thing it reads.
+pub fn dated(html: &str, url: &str, now: i64) -> String {
+    let Some(d) = page_date(html).or_else(|| url_date(url)) else { return String::new() };
+    let Some(n) = day_number(&d) else { return String::new() };
+    let age = now.div_euclid(86_400) - n;
+    if age > 3 {
+        format!("[This page was published on {d}, {age} days ago. It is not recent news: do not present it as today's, yesterday's or this week's.]\n")
+    } else if age >= 0 {
+        format!("[This page was published on {d}.]\n")
+    } else {
+        String::new()
+    }
 }
 
 fn rendered(url: &str) -> Option<String> {
@@ -1276,6 +1368,27 @@ pub fn html_text(html: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pages_own_date_is_read_and_an_old_page_is_called_old() {
+        let now = 1_796_800_000; // 9 Dec 2026
+        let meta = r#"<html><head><meta property="article:published_time" content="2026-08-20T14:03:00Z"></head><body>Storms</body></html>"#;
+        assert_eq!(page_date(meta).as_deref(), Some("2026-08-20"));
+        assert!(dated(meta, "https://example.com/a", now).starts_with("[This page was published on 2026-08-20, 111 days ago. It is not recent news"));
+        let first = r#"<meta content="2026-12-08T09:00:00-05:00" property="article:published_time">"#;
+        assert_eq!(dated(first, "https://example.com/a", now), "[This page was published on 2026-12-08.]\n");
+        let ld = r#"<script type="application/ld+json">{"@type":"NewsArticle","datePublished":"2026-12-09T01:00:00Z"}</script>"#;
+        assert_eq!(page_date(ld).as_deref(), Some("2026-12-09"));
+        assert_eq!(page_date(r#"<time datetime="2026-12-07">Monday</time>"#).as_deref(), Some("2026-12-07"));
+        // a front page with no date of its own, a date that is no date, and one from the future say nothing
+        assert_eq!(dated("<html><body><h1>News</h1><p>Call 2026-555-0100</p></body></html>", "https://example.com/news", now), "");
+        assert_eq!(dated(r#"<meta property="article:published_time" content="2026-13-45">"#, "https://example.com/a", now), "");
+        assert_eq!(dated(r#"<meta property="article:published_time" content="2027-01-01">"#, "https://example.com/a", now), "");
+        // no date in the page: the one in its address, as news sites write it
+        assert_eq!(url_date("https://ny1.com/nyc/all-boroughs/news/2026/08/21/flooding--damage-reported").as_deref(), Some("2026-08-21"));
+        assert!(dated("<html><body>Storms</body></html>", "https://ny1.com/nyc/all-boroughs/news/2026/08/21/flooding", now).contains("2026-08-21, 110 days ago"));
+        assert_eq!(url_date("https://example.com/2026/12/page"), None);
+    }
+
     use super::*;
     use crate::server::tests::{test_app, with_bot};
     use std::sync::atomic::{AtomicUsize, Ordering};
