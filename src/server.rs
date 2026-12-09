@@ -945,6 +945,7 @@ pub(crate) mod tests {
                 max_secs: 1,
                 search_first: false,
             done_after: None,
+            done_after_times: 1,
             },
         );
         app

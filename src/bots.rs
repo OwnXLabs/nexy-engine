@@ -24,11 +24,23 @@ pub struct Bot {
     /// only to say so: twice the paid output and twice the wait (Nexy Cloud, 9 Dec 2026).
     #[serde(default)]
     pub done_after: Option<String>,
+    /// How many times that tool is run before the turn ends there (1 unless set). The builder's second write
+    /// corrects its first: ending after the first left two games in six throwing an error when run, where
+    /// none had in the three days before (Nexy Cloud, 9 Dec 2026). With 2, only the closing call is saved.
+    #[serde(default = "one")]
+    pub done_after_times: usize,
+}
+
+fn one() -> usize {
+    1
 }
 
 /// The turn's last words when the tool named in `done_after` has just succeeded; None to go on.
-pub fn done(bot: &Bot, results: &[(String, &crate::model::RawCall, String)]) -> Option<String> {
+pub fn done(bot: &Bot, ran: &[String], results: &[(String, &crate::model::RawCall, String)]) -> Option<String> {
     let t = bot.done_after.as_deref()?;
+    if ran.iter().filter(|n| n.as_str() == t).count() < bot.done_after_times {
+        return None;
+    }
     results
         .iter()
         .find(|(_, c, out)| c.name == t && out.starts_with("wrote "))
@@ -111,11 +123,16 @@ mod tests {
         let call = |name: &str| crate::model::RawCall { name: name.into(), args: serde_json::json!({}) };
         let mut b: Bot = toml::from_str("name = \"builder\"\ntools = [\"write_file\"]\ndone_after = \"write_file\"").unwrap();
         let (w, r) = (call("write_file"), call("read_page"));
-        assert_eq!(done(&b, &[("s0c0".into(), &w, "wrote index.html".into())]).as_deref(), Some("Done: wrote index.html."));
-        assert_eq!(done(&b, &[("s0c0".into(), &w, "could not write: path outside the workspace".into())]), None);
-        assert_eq!(done(&b, &[("s0c0".into(), &r, "wrote nothing".into())]), None);
+        let (once, twice): (Vec<String>, Vec<String>) = (vec!["write_file".into()], vec!["write_file".into(), "write_file".into()]);
+        assert_eq!(done(&b, &once, &[("s0c0".into(), &w, "wrote index.html".into())]).as_deref(), Some("Done: wrote index.html."));
+        assert_eq!(done(&b, &once, &[("s0c0".into(), &w, "could not write: path outside the workspace".into())]), None);
+        assert_eq!(done(&b, &once, &[("s0c0".into(), &r, "wrote nothing".into())]), None);
+        // the builder's second write is its correction: the turn ends after that one
+        b.done_after_times = 2;
+        assert_eq!(done(&b, &once, &[("s0c0".into(), &w, "wrote index.html".into())]), None);
+        assert_eq!(done(&b, &twice, &[("s1c0".into(), &w, "wrote index.html".into())]).as_deref(), Some("Done: wrote index.html."));
         b.done_after = None;
-        assert_eq!(done(&b, &[("s0c0".into(), &w, "wrote index.html".into())]), None);
+        assert_eq!(done(&b, &twice, &[("s0c0".into(), &w, "wrote index.html".into())]), None);
     }
 
     use super::*;
