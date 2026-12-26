@@ -1088,6 +1088,12 @@ pub fn recent(s: &str) -> Option<&'static str> {
         .find(|r| s.trim().eq_ignore_ascii_case(r))
 }
 
+/// A result whose address names no site cannot be read (one engine sent "http:///go/v1/…"). One with no address
+/// at all is kept: that is how the app's search says "I can't search the web right now" and why.
+fn readable(url: &str) -> bool {
+    url.is_empty() || host(url).is_some_and(|(h, _)| !h.is_empty())
+}
+
 /// One search. `news`: the news engines only (SearXNG's news category).
 fn search_once(base: &str, q: &str, recent: Option<&str>, news: bool) -> Result<Vec<String>, String> {
     let mut req = agent()
@@ -1110,8 +1116,7 @@ fn search_once(base: &str, q: &str, recent: Option<&str>, news: bool) -> Result<
         .as_array()
         .map(|a| {
             a.iter()
-                // a result with no site in its address cannot be read (one engine sent "http:///go/v1/…")
-                .filter(|r| r["url"].as_str().is_some_and(|u| host(u).is_some()))
+                .filter(|r| readable(r["url"].as_str().unwrap_or("")))
                 .take(5)
                 .map(|r| {
                     format!(
@@ -1371,6 +1376,13 @@ pub fn html_text(html: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_result_with_no_site_is_dropped_and_the_note_that_search_is_off_is_kept() {
+        assert!(readable("https://example.com/a") && readable("https://example.com"));
+        assert!(!readable("http:///go/v1/x") && !readable("nonsense"));
+        assert!(readable(""), "the app's note has no address");
+    }
+
     #[test]
     fn a_pages_own_date_is_read_and_an_old_page_is_called_old() {
         let now = 1_796_800_000; // 9 Dec 2026
