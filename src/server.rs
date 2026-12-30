@@ -119,6 +119,15 @@ impl<T: Send + Sync> FromRequestParts<T> for User {
     }
 }
 
+/// Nexy's ticket for this request; a malformed one is dropped.
+fn ticket_of(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-nexy-ticket")
+        .and_then(|v| v.to_str().ok())
+        .filter(|t| crate::model::ticket_ok(t))
+        .map(String::from)
+}
+
 fn owns(app: &App, user: &str, session: &str) -> bool {
     app.store
         .session_user(session)
@@ -284,11 +293,7 @@ async fn chat(
     {
         return err(StatusCode::BAD_REQUEST, "that model is not offered here");
     }
-    let ticket = headers
-        .get("x-nexy-ticket")
-        .and_then(|v| v.to_str().ok())
-        .filter(|t| crate::model::ticket_ok(t))
-        .map(String::from);
+    let ticket = ticket_of(&headers);
     let a = app.clone();
     let s2 = session.clone();
     let research = body.research;
@@ -530,7 +535,7 @@ async fn create_job(
     let name = zone_name(&tz);
     let made = match (j.schedule.as_deref(), j.trigger.as_deref()) {
         // stored as read: "weekdays 07:30" is kept as "30 7 * * 1-5"
-        (Some(schedule), None) => match new_schedule(schedule, &tz, now()) {
+        (Some(schedule), None) => match new_schedule(schedule, &tz, now(), app.store.routine_gap_mins) {
             Ok((schedule, next)) => app
                 .store
                 .add_job(&user, &bot, &j.name, &schedule, name, &j.prompt, Some(next))
@@ -607,7 +612,7 @@ async fn confirm_job(
     // a trigger routine has no clock: events start it once it is active
     let next = match job.trigger {
         Some(_) => None,
-        None => match new_schedule(&job.schedule, &tz, now()) {
+        None => match new_schedule(&job.schedule, &tz, now(), app.store.routine_gap_mins) {
             Ok((_, n)) => Some(n),
             Err(e) => return err(StatusCode::BAD_REQUEST, &e),
         },
@@ -678,12 +683,39 @@ fn set_enabled(app: &App, user: &str, id: i64, on: bool) -> Response {
 /// The owner runs a routine once, now, and gets its result: the scheduler's own run (its prompt,
 /// never as the owner, the same taint rules), not a chat turn about it. Its schedule is unchanged.
 /// A routine started by events needs its event, so it is not run here.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RunJob {
+    /// the clock's run: only if the routine is due, which moves it on to its next run
+    due: bool,
+    /// one of NEXY_ENGINE_MODEL_ALT, as in a chat turn
+    upstream_model: Option<String>,
+}
+
 async fn run_job(
     State(app): S,
     User(user): User,
     Path(p): Path<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
 ) -> Response {
     let id = job_id(&p);
+    let ask: RunJob = if body.is_empty() {
+        RunJob::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(b) => b,
+            Err(e) => return err(StatusCode::BAD_REQUEST, &format!("the request: {e}")),
+        }
+    };
+    let model = ask.upstream_model.filter(|m| !m.is_empty());
+    if model
+        .as_ref()
+        .is_some_and(|m| !app.cfg.model_alt.contains(m))
+    {
+        return err(StatusCode::BAD_REQUEST, "that model is not offered here");
+    }
+    let ticket = ticket_of(&headers);
     let job = match app.store.job(&user, id) {
         Ok(Some(j)) => j,
         Ok(None) => return err(StatusCode::NOT_FOUND, "no routine with that id"),
@@ -705,14 +737,27 @@ async fn run_job(
         Ok(z) => z,
         Err(e) => return err(StatusCode::CONFLICT, &e),
     };
-    match app.store.start_job(id, job.next_run_at) {
+    let started = if ask.due {
+        let next = crate::scheduler::next_run(&job.schedule, &tz, now()).ok();
+        app.store.start_due(id, now(), next)
+    } else {
+        app.store.start_job(id, job.next_run_at)
+    };
+    match started {
+        Ok(0) if ask.due => return err(StatusCode::CONFLICT, "this routine is not due"),
         Ok(0) => return err(StatusCode::CONFLICT, "this routine is paused or gone"),
         Ok(_) => {}
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
     let a = app.clone();
     let ran = match tokio::task::spawn_blocking(move || {
-        let ran = crate::scheduler::execute(&a, &job, tz, None, "run now");
+        let up = crate::model::Upstream {
+            model: model.as_deref(),
+            route: None,
+            ticket: ticket.as_deref(),
+        };
+        let title = if ask.due { "scheduled" } else { "run now" };
+        let ran = crate::scheduler::execute(&a, &job, tz, None, title, Some(&up));
         // the next run as it stands now: the clock may have moved it meanwhile
         let next = match a.store.job(&job.user, job.id) {
             Ok(j) => j.and_then(|j| j.next_run_at),
@@ -1275,6 +1320,67 @@ pub(crate) mod tests {
         res.unwrap();
     }
 
+    /// A host's clock: a due routine runs once, with the host's ticket and model on its calls, for its own
+    /// person only, and moves on to its next run; the tighter limits hold.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_host_runs_what_is_due_with_its_ticket() {
+        use axum::http::HeaderMap;
+        async fn openai(h: HeaderMap, axum::Json(b): axum::Json<serde_json::Value>) -> axum::Json<serde_json::Value> {
+            let t = h.get("x-nexy-ticket").and_then(|v| v.to_str().ok()).unwrap_or("none");
+            axum::Json(serde_json::json!({"choices": [{"index": 0, "finish_reason": "stop",
+                "message": {"role": "assistant", "content": format!("ticket {t} model {}", b["model"].as_str().unwrap_or(""))}}]}))
+        }
+        let ml = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model = format!("http://{}", ml.local_addr().unwrap());
+        tokio::spawn(axum::serve(ml, axum::Router::new().route("/v1/chat/completions", axum::routing::post(openai))).into_future());
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let mut app = with_bot(test_app(port));
+        app.cfg.data_dir = std::env::temp_dir().join(format!("nexy-due-{}", std::process::id()));
+        app.cfg.model_alt = vec!["m+own1".into()];
+        app.store.max_routines = 3;
+        app.store.routine_gap_mins = 60;
+        app.backend = crate::model::Backend::new(&model, "m", None);
+        *app.backend.caps.write().unwrap() = crate::model::Caps { probed_at: 1, ..Default::default() };
+        app.bots.get_mut("nexy").unwrap().max_tokens = 64;
+        app.bots.get_mut("nexy").unwrap().max_secs = 30;
+        let app = std::sync::Arc::new(app);
+        let due = app.store.add_job("u01", "nexy", "due", "every 1h", "UTC", "p", Some(10)).unwrap();
+        let later = app.store.add_job("u01", "nexy", "later", "every 1h", "UTC", "p", Some(crate::store::now() + 900)).unwrap();
+        let srv = tokio::spawn(axum::serve(l, super::router(app.clone())).into_future());
+        let res = tokio::task::spawn_blocking(move || {
+            let call = |path: &str, user: &str, body: serde_json::Value| -> (u16, serde_json::Value) {
+                let r = match ureq::post(&format!("http://127.0.0.1:{port}{path}"))
+                    .set("x-nexy-user", user)
+                    .set("x-nexy-ticket", "u01.1763.bot.abc")
+                    .send_json(body)
+                {
+                    Ok(r) => r,
+                    Err(ureq::Error::Status(_, r)) => r,
+                    Err(e) => panic!("{e}"),
+                };
+                (r.status(), r.into_json().unwrap())
+            };
+            let run = |id: i64, user: &str| {
+                call(&format!("/api/jobs/{id}/run"), user, serde_json::json!({"due": true, "upstream_model": "m+own1"}))
+            };
+            assert_eq!(run(due, "u02").0, 404, "another person's routine");
+            assert_eq!(run(later, "u01").0, 409, "not due");
+            let (code, b) = run(due, "u01");
+            assert_eq!((code, b["run"]["reply"].as_str()), (200, Some("ticket u01.1763.bot.abc model m+own1")), "{b}");
+            assert_eq!(run(due, "u01").0, 409, "it ran and moved on");
+            let other = call(&format!("/api/jobs/{due}/run"), "u01", serde_json::json!({"upstream_model": "big"}));
+            assert_eq!(other.0, 400, "a model that is not offered");
+            let new = |s: &str| call("/api/jobs", "u01", serde_json::json!({"name": "n", "schedule": s, "prompt": "p"})).0;
+            assert_eq!((new("every 30m"), new("daily 08:00"), new("daily 09:00")), (400, 200, 409), "an hour apart, three at most");
+        })
+        .await;
+        srv.abort();
+        res.unwrap();
+        let j = app.store.job("u01", due).unwrap().unwrap();
+        assert!(j.next_run_at.unwrap() > crate::store::now() + 3000, "the next run is an hour on");
+    }
+
     /// A turn may ask for one of NEXY_ENGINE_MODEL_ALT: the model server gets that name, and where it
     /// says it ran the answer (x-nexy-answered-on) is reported. Any other name is refused.
     #[tokio::test(flavor = "multi_thread")]
@@ -1429,6 +1535,9 @@ pub(crate) mod tests {
                 think_off: None,
                 tools: None,
                 hosts: Vec::new(),
+                clock: true,
+                max_routines: None,
+                routine_gap_mins: None,
             },
             store: crate::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
             backend: crate::model::Backend::new("http://127.0.0.1:9", "m", None),

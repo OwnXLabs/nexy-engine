@@ -215,9 +215,14 @@ pub fn next_run(schedule: &str, tz: &TimeZone, from: i64) -> Result<i64, String>
 /// New routines run no more often than this.
 pub const MIN_GAP_MINS: i64 = 5;
 
-/// A schedule for a new routine: valid, and no more often than every MIN_GAP_MINS minutes.
+/// A schedule for a new routine: valid, and no more often than every `min_gap` minutes.
 /// Gives the schedule to store and its first run.
-pub fn new_schedule(schedule: &str, tz: &TimeZone, from: i64) -> Result<(String, i64), String> {
+pub fn new_schedule(
+    schedule: &str,
+    tz: &TimeZone,
+    from: i64,
+    min_gap: i64,
+) -> Result<(String, i64), String> {
     let s = canonical(schedule)?;
     let next = next_run(&s, tz, from)?;
     let gap = if s.starts_with("every ") {
@@ -227,9 +232,9 @@ pub fn new_schedule(schedule: &str, tz: &TimeZone, from: i64) -> Result<(String,
     } else {
         Cron::parse(&s).map_or(0, |c| c.min_gap())
     };
-    if gap < MIN_GAP_MINS {
+    if gap < min_gap {
         return Err(format!(
-            "\"{schedule}\" runs too often: routines run at most every {MIN_GAP_MINS} minutes"
+            "\"{schedule}\" runs too often: routines run at most every {min_gap} minutes"
         ));
     }
     Ok((s, next))
@@ -451,7 +456,15 @@ impl Ran {
 /// Runs a routine once, here and now, as every run does: its own prompt in a session of its own,
 /// never as the owner. `event` is the fenced content of the event that started it: outside
 /// content, so writes are refused and nothing new is scheduled from it.
-pub fn execute(app: &App, job: &Job, tz: TimeZone, event: Option<&str>, title: &str) -> Ran {
+/// `up`: the model and ticket this run's calls go out with, where the caller names them.
+pub fn execute(
+    app: &App,
+    job: &Job,
+    tz: TimeZone,
+    event: Option<&str>,
+    title: &str,
+    up: Option<&crate::model::Upstream>,
+) -> Ran {
     let kind = if event.is_some() { "event" } else { "cron" };
     let session = format!("{kind}-{}-{}", job.id, now());
     let Some(bot) = app.bots.get(&job.bot) else {
@@ -488,7 +501,7 @@ pub fn execute(app: &App, job: &Job, tz: TimeZone, event: Option<&str>, title: &
             cancel: None,
             progress: None,
             on_text: None,
-            upstream: None,
+            upstream: up,
         },
     )
     .map(|t| t.reply);
@@ -519,7 +532,7 @@ pub fn start(
         } else {
             "scheduled"
         };
-        let ran = execute(&app, &job, tz, event.as_deref(), title);
+        let ran = execute(&app, &job, tz, event.as_deref(), title, None);
         if let Err(e) = app.store.finish_job(job.id, &ran.status(), next) {
             eprintln!("scheduler: job {}: {e}", job.id);
         }
@@ -528,7 +541,7 @@ pub fn start(
 
 #[cfg(test)]
 mod tests {
-    use super::{due, new_schedule, next_run, routine_turn, zone};
+    use super::{MIN_GAP_MINS, due, new_schedule, next_run, routine_turn, zone};
     use crate::store::{PENDING, Store};
     use jiff::tz::TimeZone;
     const UTC: TimeZone = TimeZone::UTC;
@@ -589,7 +602,7 @@ mod tests {
             "0 9 * * 1-5",
             "0,30 * * * *",
         ] {
-            assert!(new_schedule(ok, &UTC, t).is_ok(), "{ok} was refused");
+            assert!(new_schedule(ok, &UTC, t, MIN_GAP_MINS).is_ok(), "{ok} was refused");
         }
         for fast in [
             "every 1m",
@@ -600,11 +613,11 @@ mod tests {
             "0,58 * * * *",
             "* 9 1 1 *",
         ] {
-            let e = new_schedule(fast, &UTC, t).unwrap_err();
+            let e = new_schedule(fast, &UTC, t, MIN_GAP_MINS).unwrap_err();
             assert!(e.contains("too often"), "{fast}: {e}");
         }
         assert!(
-            new_schedule("whenever", &UTC, t)
+            new_schedule("whenever", &UTC, t, MIN_GAP_MINS)
                 .unwrap_err()
                 .contains("unsupported")
         );
@@ -670,7 +683,7 @@ mod tests {
             );
         }
         assert_eq!(
-            new_schedule("0 7:30 * * 1-5", &manila, from).unwrap().0,
+            new_schedule("0 7:30 * * 1-5", &manila, from, MIN_GAP_MINS).unwrap().0,
             "30 7 * * 1-5"
         );
     }

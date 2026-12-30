@@ -47,8 +47,14 @@ fn build() -> Result<App, String> {
 fn build_with(cfg: config::Config) -> Result<App, String> {
     std::fs::create_dir_all(&cfg.data_dir)
         .map_err(|e| format!("{}: {e}", cfg.data_dir.display()))?;
-    let store = store::Store::open(&cfg.data_dir.join("engine.db"))
+    let mut store = store::Store::open(&cfg.data_dir.join("engine.db"))
         .map_err(|e| format!("database: {e}"))?;
+    if let Some(n) = cfg.max_routines {
+        store.max_routines = n;
+    }
+    if let Some(n) = cfg.routine_gap_mins {
+        store.routine_gap_mins = n;
+    }
     let bots = bots::load(&cfg.packs_dir)?;
     let default_bot = if bots.contains_key("nexy") {
         "nexy".into()
@@ -325,7 +331,9 @@ fn idle_memory(n: usize) -> i32 {
 async fn serve(app: Arc<App>) -> i32 {
     let a = app.clone();
     tokio::task::spawn_blocking(move || ensure_probed(&a));
-    tokio::spawn(scheduler::run(app.clone()));
+    if app.cfg.clock {
+        tokio::spawn(scheduler::run(app.clone()));
+    }
     let local = matches!(app.cfg.host.as_str(), "127.0.0.1" | "localhost" | "::1");
     if !local && app.cfg.api_key.is_none() {
         eprintln!(

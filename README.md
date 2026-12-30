@@ -59,6 +59,13 @@ tools work natively) and keeps the answer in `caps.json`. For a model that count
 `no_thinking`, `stays_on`; default `template_kwargs`) and `NEXY_ENGINE_TOOLS` (`native`, `json`,
 `text`; default `text`), and only the user's turns reach the model.
 
+A host that runs many engines and stops the idle ones keeps the routines' clock itself:
+`NEXY_ENGINE_CLOCK=off` stops the engine's own, and `POST /api/jobs/{id}/run` with `{"due": true}`
+runs a routine only if it is due and moves it on to its next run. The request's `x-nexy-ticket` and
+`upstream_model` go with the run's model calls, as in a chat turn. `NEXY_ENGINE_MAX_ROUTINES`
+(default 50) is how many routines one person may keep, `NEXY_ENGINE_ROUTINE_GAP_MINS` (default 5)
+the fewest minutes between two runs of a new one.
+
 ## API
 
 - `POST /v1/chat/completions`: OpenAI-shaped. The engine keeps each session's history; only the

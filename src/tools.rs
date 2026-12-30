@@ -751,7 +751,7 @@ fn routine(args: &Value, cx: &Ctx) -> Result<String, String> {
 /// owner asked for at 7:30 is never quietly saved at 7:00.
 fn saved_schedule(cx: &Ctx, schedule: &str) -> Result<(String, i64), String> {
     use crate::scheduler::{UNSUPPORTED, clock, new_schedule, time_of_day};
-    let (stored, next) = match new_schedule(schedule, &cx.tz, crate::store::now()) {
+    let (stored, next) = match new_schedule(schedule, &cx.tz, crate::store::now(), cx.store.routine_gap_mins) {
         Ok(v) => v,
         Err(e) if e.starts_with(UNSUPPORTED) => {
             let times = schedule

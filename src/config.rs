@@ -23,10 +23,34 @@ pub struct Config {
     pub tools: Option<String>,
     /// extra Host names a keyless engine answers to, from NEXY_ENGINE_HOSTS (comma separated)
     pub hosts: Vec<String>,
+    /// NEXY_ENGINE_CLOCK=off: scheduled routines are started by the host (POST /api/jobs/{id}/run with
+    /// {"due": true}), never by this engine's own clock
+    pub clock: bool,
+    /// routines one person may keep, and the fewest minutes between runs of a new one
+    pub max_routines: Option<i64>,
+    pub routine_gap_mins: Option<i64>,
 }
 
 fn var(k: &str) -> Option<String> {
     std::env::var(k).ok().filter(|v| !v.trim().is_empty())
+}
+
+fn off(k: &str) -> bool {
+    var(k).is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "off" | "0" | "false" | "no"
+        )
+    })
+}
+
+fn number(k: &str) -> Option<i64> {
+    let v = var(k)?;
+    let n = v.trim().parse().ok().filter(|n| *n >= 0);
+    if n.is_none() {
+        eprintln!("{k}={v}: not a number, ignored");
+    }
+    n
 }
 
 impl Config {
@@ -64,12 +88,10 @@ impl Config {
                 .max(1),
             api_key: var("NEXY_ENGINE_KEY"),
             caps_file: var("NEXY_ENGINE_CAPS_FILE").map(PathBuf::from),
-            probe: !var("NEXY_ENGINE_PROBE").is_some_and(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "off" | "0" | "false" | "no"
-                )
-            }),
+            probe: !off("NEXY_ENGINE_PROBE"),
+            clock: !off("NEXY_ENGINE_CLOCK"),
+            max_routines: number("NEXY_ENGINE_MAX_ROUTINES"),
+            routine_gap_mins: number("NEXY_ENGINE_ROUTINE_GAP_MINS"),
             think_off: var("NEXY_ENGINE_THINK_OFF"),
             tools: var("NEXY_ENGINE_TOOLS"),
             hosts: var("NEXY_ENGINE_HOSTS")

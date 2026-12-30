@@ -5,6 +5,10 @@ use std::sync::Mutex;
 
 pub struct Store {
     db: Mutex<Connection>,
+    /// routines one person may keep, waiting ones included
+    pub max_routines: i64,
+    /// minutes between two runs of a new routine, at least
+    pub routine_gap_mins: i64,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -157,7 +161,11 @@ impl Store {
                 db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ddl}"))?;
             }
         }
-        Ok(Store { db: Mutex::new(db) })
+        Ok(Store {
+            db: Mutex::new(db),
+            max_routines: MAX_JOBS_PER_USER,
+            routine_gap_mins: crate::scheduler::MIN_GAP_MINS,
+        })
     }
 
     pub fn ensure_session(
@@ -359,9 +367,10 @@ impl Store {
     ) -> Result<i64, JobError> {
         let db = self.db.lock().unwrap();
         let count = |sql: &str, v: &str| db.query_row(sql, params![v], |r| r.get::<_, i64>(0));
-        if count("SELECT COUNT(*) FROM jobs WHERE user = ?1", user)? >= MAX_JOBS_PER_USER {
+        if count("SELECT COUNT(*) FROM jobs WHERE user = ?1", user)? >= self.max_routines {
             return Err(JobError::Full(format!(
-                "routine limit reached ({MAX_JOBS_PER_USER}, waiting ones included): delete one first"
+                "routine limit reached ({}, waiting ones included): delete one first",
+                self.max_routines
             )));
         }
         if count("SELECT COUNT(*) FROM jobs WHERE bot = ?1", bot)? >= MAX_JOBS_PER_BOT {
@@ -431,6 +440,16 @@ impl Store {
         self.db.lock().unwrap().execute(
             "UPDATE jobs SET last_run_at = ?2, last_status = 'running', next_run_at = ?3 WHERE id = ?1 AND status = 'active' AND enabled = 1",
             params![id, now(), next],
+        )
+    }
+
+    /// Starts a run only if it is due, and moves the routine on to its next one in the same step: of two
+    /// callers asking at once, one gets it.
+    pub fn start_due(&self, id: i64, at: i64, next: Option<i64>) -> rusqlite::Result<usize> {
+        self.db.lock().unwrap().execute(
+            "UPDATE jobs SET last_run_at = ?2, last_status = 'running', next_run_at = ?3
+             WHERE id = ?1 AND status = 'active' AND enabled = 1 AND next_run_at <= ?2",
+            params![id, at, next],
         )
     }
 
