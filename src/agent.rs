@@ -45,6 +45,7 @@ pub struct Input<'a> {
     pub research: Option<bool>,
     pub tz: jiff::tz::TimeZone, // the owner's zone: "8 am" in a routine means 8 am there
     pub workspace: Option<&'a std::path::Path>,
+    pub keep: bool, // false: forgotten once the turn ends (by the caller), or at the next start
     pub cancel: Option<&'a AtomicBool>,
     pub progress: Option<&'a Progress<'a>>,
     pub on_text: Option<&'a dyn Fn(&str)>,
@@ -138,12 +139,11 @@ pub fn run(app: &App, bot: &Bot, input: Input) -> Result<Turn, String> {
             input.session,
             &bot.name,
             &title(input.text),
-            if input.owner { "api" } else { "cron" },
+            if !input.keep { crate::store::ONCE } else if input.owner { "api" } else { "cron" },
         )
         .map_err(db)?;
 
-    let mut hist: Vec<Value> = Vec::new();
-    let mut chars = 0;
+    let (mut hist, mut chars): (Vec<Value>, usize) = (Vec::new(), 0);
     for m in store
         .messages(input.session, HISTORY_MSGS * 3)
         .map_err(db)?

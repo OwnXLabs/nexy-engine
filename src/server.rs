@@ -300,6 +300,8 @@ async fn chat(
     let started = std::time::Instant::now();
     let created = now();
     let id = format!("chatcmpl-{created}");
+    // "no": what is said in this turn stays nowhere here, for a caller that keeps it elsewhere
+    let keep = headers.get("x-nexy-keep").is_none_or(|v| v != "no");
     let turn = move |on_text: Option<&dyn Fn(&str)>,
                      progress: Option<&agent::Progress>,
                      cancel: Option<&AtomicBool>,
@@ -309,7 +311,7 @@ async fn chat(
             route,
             ticket: ticket.as_deref(),
         };
-        agent::run(
+        let done = agent::run(
             &a,
             &bot,
             Input {
@@ -322,12 +324,17 @@ async fn chat(
                 research,
                 tz: tz.clone(),
                 workspace: None,
+                keep,
                 cancel,
                 progress,
                 on_text,
                 upstream: Some(&up),
             },
-        )
+        );
+        if !keep && let Err(e) = a.store.delete_session(&user, &s2) {
+            eprintln!("a conversation not to be kept is still here: {e}");
+        }
+        done
     };
 
     if body.stream {
@@ -1379,6 +1386,54 @@ pub(crate) mod tests {
         res.unwrap();
         let j = app.store.job("u01", due).unwrap().unwrap();
         assert!(j.next_run_at.unwrap() > crate::store::now() + 3000, "the next run is an hour on");
+    }
+
+    /// A turn sent with x-nexy-keep: no is answered as any other and leaves no conversation behind.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_not_to_be_kept_leaves_nothing() {
+        async fn openai(axum::Json(b): axum::Json<serde_json::Value>) -> axum::response::Response {
+            use axum::response::IntoResponse;
+            if b["stream"] == true {
+                let c = serde_json::json!({"choices": [{"index": 0, "delta": {"content": "hello"}, "finish_reason": "stop"}]});
+                return format!("data: {c}\n\ndata: [DONE]\n\n").into_response();
+            }
+            axum::Json(serde_json::json!({"choices": [{"index": 0, "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "hello"}}]})).into_response()
+        }
+        let ml = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model = format!("http://{}", ml.local_addr().unwrap());
+        tokio::spawn(axum::serve(ml, axum::Router::new().route("/v1/chat/completions", axum::routing::post(openai))).into_future());
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let mut app = with_bot(test_app(port));
+        app.cfg.data_dir = std::env::temp_dir().join(format!("nexy-keep-{}", std::process::id()));
+        app.backend = crate::model::Backend::new(&model, "m", None);
+        *app.backend.caps.write().unwrap() = crate::model::Caps { probed_at: 1, ..Default::default() };
+        let app = std::sync::Arc::new(app);
+        let srv = tokio::spawn(axum::serve(l, super::router(app.clone())).into_future());
+        let res = tokio::task::spawn_blocking(move || {
+            for (session, keep, stream) in [("k1", None, false), ("n1", Some("no"), false), ("n2", Some("no"), true)] {
+                let mut r = ureq::post(&format!("http://127.0.0.1:{port}/v1/chat/completions"))
+                    .set("x-nexy-user", "u01")
+                    .set("x-session-id", session);
+                if let Some(k) = keep {
+                    r = r.set("x-nexy-keep", k);
+                }
+                let said = r
+                    .send_json(serde_json::json!({"messages": [{"role": "user", "content": "hi"}], "stream": stream}))
+                    .unwrap()
+                    .into_string()
+                    .unwrap();
+                assert!(said.contains("hello"), "{session}: {said}");
+            }
+        })
+        .await;
+        srv.abort();
+        res.unwrap();
+        let kept: Vec<String> = app.store.sessions("u01", 9).unwrap().into_iter().map(|s| s.id).collect();
+        assert_eq!(kept, ["k1"]);
+        assert!(app.store.messages("n1", 9).unwrap().is_empty() && app.store.messages("n2", 9).unwrap().is_empty());
+        assert_eq!(app.store.messages("k1", 9).unwrap().len(), 2);
     }
 
     /// A turn may ask for one of NEXY_ENGINE_MODEL_ALT: the model server gets that name, and where it

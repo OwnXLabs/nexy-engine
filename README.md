@@ -66,6 +66,8 @@ runs a routine only if it is due and moves it on to its next run. The request's 
 (default 50) is how many routines one person may keep, `NEXY_ENGINE_ROUTINE_GAP_MINS` (default 5)
 the fewest minutes between two runs of a new one.
 
+A turn sent with `x-nexy-keep: no` is answered and then forgotten: nothing of it stays in this engine.
+
 ## API
 
 - `POST /v1/chat/completions`: OpenAI-shaped. The engine keeps each session's history; only the

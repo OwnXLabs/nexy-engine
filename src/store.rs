@@ -93,6 +93,8 @@ impl From<rusqlite::Error> for JobError {
     }
 }
 
+/// The source of a conversation that is forgotten as soon as its turn ends (x-nexy-keep: no).
+pub const ONCE: &str = "once";
 pub const DEFAULT_USER: &str = "owner";
 const USER_COL: &str = "TEXT NOT NULL DEFAULT 'owner'";
 
@@ -161,6 +163,12 @@ impl Store {
                 db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ddl}"))?;
             }
         }
+        // turns not to be kept that a crash cut short (see ONCE)
+        db.execute(
+            "DELETE FROM messages WHERE session_id IN (SELECT id FROM sessions WHERE source = ?1)",
+            params![ONCE],
+        )?;
+        db.execute("DELETE FROM sessions WHERE source = ?1", params![ONCE])?;
         Ok(Store {
             db: Mutex::new(db),
             max_routines: MAX_JOBS_PER_USER,
@@ -195,6 +203,7 @@ impl Store {
             .optional()
     }
 
+    /// Adds to a conversation that is there: one forgotten while its turn still ran stays forgotten.
     pub fn append(
         &self,
         session: &str,
@@ -204,7 +213,8 @@ impl Store {
     ) -> rusqlite::Result<()> {
         self.db.lock().unwrap().execute(
             "INSERT INTO messages(session_id, seq, role, content, tool_name, ts)
-             VALUES (?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?1), ?2, ?3, ?4, ?5)",
+             SELECT ?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?1), ?2, ?3, ?4, ?5
+             WHERE EXISTS (SELECT 1 FROM sessions WHERE id = ?1)",
             params![session, role, content, tool_name, now()],
         )?;
         Ok(())
@@ -576,6 +586,27 @@ fn forget_events(db: &Connection, id: i64, deleted: usize) -> rusqlite::Result<u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_forgotten_conversation_stays_forgotten() {
+        let path = std::env::temp_dir().join(format!("nexy-once-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let s = Store::open(&path).unwrap();
+        s.ensure_session("a", "s1", "nexy", "t", "api").unwrap();
+        s.append("s1", "user", "hello", None).unwrap();
+        s.delete_session("a", "s1").unwrap();
+        s.append("s1", "assistant", "late", None).unwrap();
+        assert!(s.messages("s1", 9).unwrap().is_empty(), "a turn still running writes nothing back");
+        s.ensure_session("a", "kept", "nexy", "t", "api").unwrap();
+        s.append("kept", "user", "hello", None).unwrap();
+        s.ensure_session("a", "cut", "nexy", "t", super::ONCE).unwrap();
+        s.append("cut", "user", "hello", None).unwrap();
+        drop(s);
+        let s = Store::open(&path).unwrap();
+        assert!(s.messages("cut", 9).unwrap().is_empty(), "a crash leaves none behind");
+        assert_eq!(s.messages("kept", 9).unwrap().len(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn civil_dates() {

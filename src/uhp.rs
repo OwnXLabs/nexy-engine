@@ -502,6 +502,7 @@ async fn create(
                 research,
                 tz,
                 workspace: None,
+                keep: true,
                 cancel: Some(&t.cancel),
                 progress: Some(&progress),
                 on_text: None,

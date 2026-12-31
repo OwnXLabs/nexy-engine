@@ -498,6 +498,7 @@ pub fn execute(
             research: None,
             tz,
             workspace: None,
+            keep: true,
             cancel: None,
             progress: None,
             on_text: None,
