@@ -131,7 +131,7 @@ impl Store {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         let db = Connection::open(path)?;
         db.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-2000;
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-2000; PRAGMA secure_delete=ON;
              CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, bot TEXT NOT NULL, title TEXT NOT NULL,
                source TEXT NOT NULL, started_at INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS messages(session_id TEXT NOT NULL, seq INTEGER NOT NULL, role TEXT NOT NULL,
@@ -265,6 +265,8 @@ impl Store {
         )?;
         if n > 0 {
             db.execute("DELETE FROM messages WHERE session_id = ?1", params![id])?;
+            // the write-ahead file still holds the words until it is emptied
+            db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
         }
         Ok(n)
     }
@@ -597,6 +599,13 @@ mod tests {
         s.delete_session("a", "s1").unwrap();
         s.append("s1", "assistant", "late", None).unwrap();
         assert!(s.messages("s1", 9).unwrap().is_empty(), "a turn still running writes nothing back");
+        s.ensure_session("a", "s2", "nexy", "t", "api").unwrap();
+        s.append("s2", "user", &"heliotrope ".repeat(900), None).unwrap();
+        s.delete_session("a", "s2").unwrap();
+        for ext in ["", "-wal"] {
+            let raw = std::fs::read(format!("{}{ext}", path.display())).unwrap();
+            assert!(!raw.windows(10).any(|w| w == b"heliotrope"), "its words are still in the file{ext}");
+        }
         s.ensure_session("a", "kept", "nexy", "t", "api").unwrap();
         s.append("kept", "user", "hello", None).unwrap();
         s.ensure_session("a", "cut", "nexy", "t", super::ONCE).unwrap();
